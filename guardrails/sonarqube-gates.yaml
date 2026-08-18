@@ -1,0 +1,110 @@
+# SonarQube quality gate configuration for agent-authored code paths.
+#
+# This gate is stricter than the org-wide default gate. Rationale: agent-generated code compiles
+# cleanly and passes its own self-authored tests far more often than it is actually correct, so
+# the gate has to catch classes of bug that "code runs, tests are green" doesn't. See
+# patterns/test-strategy.md for how this plugs into CI, and patterns/code-review-checklist.md for
+# what a human still checks on top of this.
+#
+# Apply this gate to any project/module tagged `ai-assisted` in SonarQube project settings.
+
+qualityGate:
+  name: ai-assisted-strict
+
+  conditions:
+    # --- Null safety ------------------------------------------------------------------------
+    # Null dereference is the single most common class of bug seen in agent-generated code in
+    # this project — a happy-path implementation compiles and passes agent-authored tests, then
+    # NPEs (or silently defaults) the first time a real system sends an optional field agent
+    # didn't see in its training examples or sample data.
+    - metric: new_reliability_rating
+      op: GREATER_THAN
+      threshold: "1"        # must be A (1) on new code; any B+ fails the gate
+      description: >
+        Blocks on any reliability issue in new code, not just bugs already flagged as blocker.
+        Null-dereference and resource-leak rules are escalated to BLOCKER severity in the rule
+        profile below rather than left at their default CRITICAL, specifically because agents
+        tend to introduce them in code that otherwise looks clean.
+
+    # --- Test coverage ------------------------------------------------------------------------
+    # Coverage threshold is intentionally higher than the legacy-code baseline (typically 60-70%
+    # in this org). Agent-authored code has no excuse for skipping test generation — the agent
+    # can write tests as fast as it writes implementation — so a low-coverage agent PR is a
+    # signal the agent was told to skip tests, not that tests were expensive to write.
+    - metric: new_coverage
+      op: LESS_THAN
+      threshold: "85"
+      description: >
+        New code below 85% line coverage fails the gate. Applies to new_coverage (diff coverage),
+        not overall project coverage, so legacy modules aren't retroactively penalized.
+
+    - metric: new_line_coverage
+      op: LESS_THAN
+      threshold: "85"
+
+    # --- Security hotspots --------------------------------------------------------------------
+    # Security hotspots cannot be auto-reviewed or auto-dismissed on agent-authored PRs. Every
+    # hotspot requires an explicit human "Safe"/"Fixed" review decision in SonarQube before the
+    # gate passes, regardless of how the code otherwise looks.
+    - metric: security_hotspots_reviewed
+      op: LESS_THAN
+      threshold: "100"
+      description: >
+        100% of new security hotspots must have an explicit human review decision. No
+        auto-resolution rule is configured for this gate, unlike the org-wide default gate which
+        allows auto-resolution for a small allowlist of low-risk hotspot categories.
+
+    - metric: new_security_rating
+      op: GREATER_THAN
+      threshold: "1"        # must be A on new code
+
+    # --- Maintainability / duplication ---------------------------------------------------------
+    # Agents occasionally reproduce near-duplicate mapper/validator logic instead of reusing an
+    # existing one, because they don't reliably discover existing implementations across the
+    # codebase. Duplication threshold is tightened to surface this early rather than after a
+    # third near-duplicate mapper has shipped.
+    - metric: new_duplicated_lines_density
+      op: GREATER_THAN
+      threshold: "3"
+
+    - metric: new_maintainability_rating
+      op: GREATER_THAN
+      threshold: "1"        # must be A on new code
+
+  # Rule severity escalations applied to the ai-assisted quality profile (in addition to the
+  # gate conditions above). These change how issues are *classified*, which feeds into the
+  # reliability/security ratings the conditions above key off of.
+  ruleSeverityOverrides:
+    - rule: java:S2259          # Null pointers should not be dereferenced
+      severity: BLOCKER
+      why: >
+        Default severity is CRITICAL. Escalated because this is the most common agent-introduced
+        defect class in this project's mappers — see patterns/code-review-checklist.md.
+
+    - rule: java:S2095          # Resources should be closed
+      severity: BLOCKER
+      why: >
+        Agents generating SAP/file-integration code frequently open streams/connections in a
+        try block without try-with-resources when the happy path doesn't obviously need cleanup.
+
+    - rule: python:S5445        # Insecure temporary file creation
+      severity: BLOCKER
+      why: >
+        Applies to eval/CI scripts (see examples/eval-validation-example.py's category) that
+        occasionally need scratch files for sample data — insecure temp file handling here has
+        bitten other teams reusing agent-generated CI scripts as a starting point.
+
+    - rule: common:S125         # Commented-out code should be removed
+      severity: MAJOR
+      why: >
+        Agents sometimes leave a previous attempt commented out instead of deleting it. Not a
+        correctness issue, but a strong signal the diff wasn't cleaned up before requesting
+        review — worth flagging even at non-blocking severity.
+
+  # Hotspot categories that are explicitly NOT eligible for auto-resolution on this gate, even
+  # where the org-wide default gate permits it.
+  hotspotAutoResolutionDisabled:
+    - weak-cryptography
+    - auth
+    - insecure-conf
+    - file-manipulation   # relevant given the volume of SAP/bank file parsing in this codebase
